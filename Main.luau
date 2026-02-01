@@ -8,8 +8,7 @@ It is ran on both client and server side
 it is probably the last version that will only be used as a showcase of what i can do it is not meant to be perfectly optimised or to be game ready.
 the only point of this is to show i can create realistic physic entity.
 
-slight modification made since i want to update the system to take into account engine rpm ect 
-probably gonna be outdated really soon
+and spoiler warning the comments in this code are meant to show i have a good understanding of luau and this code (hum hum AI users) so if you decline me for having orthographic errors while it is still understandable you dont do your job correctly :p (this message was for one person in particular)
 ]]
 -- Services and requirings
 local ReplicatedStorage = game:GetService("ReplicatedStorage") 
@@ -56,7 +55,6 @@ export type VehicleConfig = {
 
 	-- Performance
 	Acceleration: number;             -- Throttle response smoothing
-	MaxSpeed: number;                 -- Top speed (now limited by gearing + RPM)
 }
 
 local module = {}
@@ -76,6 +74,8 @@ function module.IsCarValid(Car:Model)
 	Valid = Car:FindFirstChild("AnimationData"):FindFirstChild("SmoothSteer") and Valid 
 	Valid = Car:FindFirstChild("AnimationData"):FindFirstChild("SmoothThrottle") and Valid 
 	Valid = Car:FindFirstChild("AnimationData"):FindFirstChild("SlipAngle") and Valid 
+	Valid = Car:FindFirstChild("AnimationData"):FindFirstChild("EngineRPM") and Valid 
+	Valid = Car:FindFirstChild("AnimationData"):FindFirstChild("CurrentGear") and Valid 
 	Valid = Car:FindFirstChild("Wheels") and Valid 
 	Valid = Car:FindFirstChild("Config") and Car:FindFirstChild("Config"):IsA("ModuleScript") and Valid 
 	return Valid
@@ -84,7 +84,7 @@ end
 --[[
 Calculate engine torque based on RPM and throttle using a parameterized curve
 ]]
-local function CalculateEngineTorque(EngineRPM:number, ThrottleInput:number, Config:VehicleConfig) -- not added yet
+local function CalculateEngineTorque(EngineRPM:number, ThrottleInput:number, Config:VehicleConfig)
 	local rpm = math.clamp(EngineRPM, Config.EngineIdleRPM, Config.EngineRedlineRPM)
 
 	-- normalized position in RPM range
@@ -103,20 +103,30 @@ end
 --[[
 Update engine RPM based on torque inputs and inertia
 ]]
-local function UpdateEngineRPM(CurrentRPM:number, ThrottleTorque:number, EngineFriction:number, ClutchDrag:number, Config:VehicleConfig, delta:number) -- same
+local function UpdateEngineRPM(CurrentRPM:number, ThrottleTorque:number, EngineFriction:number, ClutchDrag:number, Config:VehicleConfig, delta:number)
 	local netTorque = ThrottleTorque - EngineFriction - ClutchDrag
 	local angularAccel = netTorque / Config.EngineInertia
-	local newRPM = CurrentRPM + (angularAccel * delta * 60 / (2 * math.pi)) -- convert to RPM
+	local rpmChange = angularAccel * delta * 60 / (2 * math.pi) -- the change of RPM (passive loss + acceleration)
 
-	return math.clamp(newRPM, 0, Config.EngineRedlineRPM)
+	-- smooth the RPM change to avoid jitter
+	local maxRPMChangePerFrame = 500 * delta -- limit how fast RPM can change i know it should be a setting but really if it isnt 500 then it must be a weird engine so i didnt bother since it is again a showcase not a product
+	rpmChange = math.clamp(rpmChange, -maxRPMChangePerFrame, maxRPMChangePerFrame) 
+
+	local newRPM = CurrentRPM + rpmChange -- i should really stop putting comments in that kind of places but oh well i know you will put something like "not enough comments" or something if i dont right?
+
+	return math.clamp(newRPM, Config.EngineIdleRPM, Config.EngineRedlineRPM)
 end
 
 --[[
 Calculate clutch torque transfer between engine and wheels
 ]]
-local function CalculateClutchTorque(EngineRPM:number, WheelAngularVel:number, GearRatio:number, ClutchEngagement:number, Config:VehicleConfig) -- same again
-	local rpmDifference = EngineRPM - (WheelAngularVel * 60 / (2 * math.pi) * GearRatio)
-	local clutchTorque = rpmDifference * Config.ClutchStiffness * ClutchEngagement
+local function CalculateClutchTorque(EngineRPM:number, WheelAngularVel:number, GearRatio:number, ClutchEngagement:number, Config:VehicleConfig)
+	-- really it doesnt need explaining its all really simple stuff but imma do it anyway:
+	-- calculate the difference of RPM between the wheel and the engine then calculate the torque by multiplying it by a config setting and disabling it if the clutch is disengaged
+	
+	local wheelRPM = WheelAngularVel * 60 / (2 * math.pi) * GearRatio * Config.FinalDriveRatio 
+	local rpmDifference = EngineRPM - wheelRPM 
+	local clutchTorque = rpmDifference * Config.ClutchStiffness * ClutchEngagement 
 
 	return clutchTorque
 end
@@ -132,26 +142,48 @@ local function CalculateSuspensionForce(Offset:number, DampingVelocity:number, S
 end
 
 --[[
+Calculate engine torque curve factor (0-1 multiplier)
+]]
+local function CalculateEngineTorqueFactor(EngineRPM:number, Config:VehicleConfig)
+	local rpm = math.clamp(EngineRPM, Config.EngineIdleRPM, Config.EngineRedlineRPM) -- current RPM
+	local t = (rpm - Config.EngineIdleRPM) / (Config.EngineRedlineRPM - Config.EngineIdleRPM) -- how close it is to the "max" RPM
+	local peakT = (Config.EnginePeakTorqueRPM - Config.EngineIdleRPM) / (Config.EngineRedlineRPM - Config.EngineIdleRPM) -- the peak it should reach
+	local curveValue = math.exp(-Config.EngineCurveSharpness * (t - peakT)^2) -- final value smoothed out
+
+	return curveValue
+end
+
+--[[
 Calculate tire forces with friction circle
 ]]
-local function CalculateTireForces(LocalVelocity:Vector3, Throttle:number, h:number, SmoothThrottle:number, Config:VehicleConfig)
-	local ForwardVel = LocalVelocity.Z -- forward velocity (why am i explaining ANY of that?)
-	local ZForce = math.lerp(ForwardVel * Config.WheelFriction, Throttle * h, SmoothThrottle) -- ZForce gonna get replaced soon as the type suggests
+local function CalculateTireForces(LocalVelocity:Vector3, EngineRPM:number, ThrottleInput:number, CurrentGear:number, ClutchEngagement:number, Config:VehicleConfig, LDirection:number)
+	local ForwardVel = LocalVelocity.Z
 
-	local RightVel = LocalVelocity.X -- ok really ima stop explaining theses you get it
-	local XForce = -RightVel * Config.WheelFriction 
+	local currentGearRatio = Config.GearRatios[CurrentGear]
+	local theoreticalMaxSpeed = (Config.EngineRedlineRPM / 60 * 2 * math.pi) / (math.abs(currentGearRatio) * Config.FinalDriveRatio) -- max speed of this wheel right now it doesnt matter but i could make a differencial system if im not lazy again its just a showcase so i didnt bother
+	local h = math.clamp(1 - math.min(1, ForwardVel / theoreticalMaxSpeed * LDirection * -1), -1, 1) -- YES i know it is unrealistic but i want reliability over realism here
 
-	local Drifting = 1 -- base value
+	local rpmFactor = CalculateEngineTorqueFactor(EngineRPM, Config) -- realism (just look at the function for explanations)
+	
+	local frictionFactor = (math.abs(ThrottleInput)<0.5) and 1-math.abs(ThrottleInput)*2 or 0 -- i know making it switch like that is unrealistic but who is even gonna notice it?
+	
+	local Throttle = math.abs(ThrottleInput) * Config.EngineMaxTorque * rpmFactor * math.sign(ThrottleInput + .001 * LDirection)
+	local ZForce = math.lerp(ForwardVel * Config.WheelFriction * frictionFactor, Throttle * h, math.abs(ThrottleInput)) -- friction when friction factor is 1 and Throttle force
 
-	local combined = math.sqrt(ZForce^2 + XForce^2) -- pythagore we dont see you enough
-	if combined > Config.MaxGrip then -- if it exceeds
-		local scale = Config.MaxGrip / combined -- how much it exceeds it i dont think i need to explain more for the next 3
+	local RightVel = LocalVelocity.X
+	local XForce = -RightVel * Config.WheelFriction -- friction but on the x axis...
+
+	local Drifting = 1 -- base value = not drifting
+
+	local combined = math.sqrt(ZForce^2 + XForce^2)
+	if combined > Config.MaxGrip then
+		local scale = Config.MaxGrip / combined -- factor used to cap the forces and make cool drifting effects (kinda only for the effects)
 		ZForce *= scale 
 		XForce *= scale 
 		Drifting = scale
 	end
-
-	return ZForce, XForce, Drifting
+	
+	return ZForce*ClutchEngagement, XForce, Drifting -- ZForce is multiplied by ClutchEngagement because that is indeed how it works in real life too (yes in real life friction would stop it but do i look like imma do air resistance too?)
 end
 
 --[[
@@ -169,11 +201,39 @@ local function UpdateWheelTransform(Wheel:Instance, AnimationOffset:number, Whee
 end
 
 --[[
+Handle automatic transmission shifting with gear-specific shift points
+]]
+local function HandleAutoTransmission(EngineRPM:number, CurrentGear:number, ThrottleInput:number, VehicleSpeed:number, Config:VehicleConfig)
+	local newGear = CurrentGear
+	local maxGear = #Config.GearRatios
+
+	if ThrottleInput>0 then
+		-- upshift - higher gears need higher RPM to shift
+		local gearShiftUpRPM = Config.ShiftUpRPM * CurrentGear+Config.EngineIdleRPM  -- lower gears shift earlier
+		if EngineRPM > gearShiftUpRPM and CurrentGear < maxGear and ThrottleInput > 0.1 and VehicleSpeed > 5 then
+			newGear = CurrentGear + 1
+		end
+
+		-- downshift - prevent if already at low RPM for current gear
+		local gearShiftDownRPM = Config.ShiftUpRPM * CurrentGear+Config.EngineIdleRPM-Config.ShiftDownRPM  -- higher gears have higher minimum
+		if EngineRPM < gearShiftDownRPM and CurrentGear > 1 and VehicleSpeed > 2 then
+			newGear = CurrentGear - 1
+		end
+	else
+		newGear=1 -- we dont want higher gear in reverse
+	end
+
+	return newGear
+end
+
+--[[
 The main function of the module
 
 Its tasks:
 -- Suspension simulation
 -- Tire grip simulation
+-- Engine RPM simulation
+-- Transmission simulation
 -- Set Animation Data for other needs
 -- Basic wheel animation and replication
 
@@ -191,13 +251,15 @@ function module.HandleCar(Car:Model)
 
 	--[[
 	Debug Car flip keybind
+	
+	Studio only an a nesting issue but since its a studio only it wont cause any issue
 	]]
-	if RunService:IsClient() then
+	if RunService:IsClient() and RunService:IsStudio() then
 		local RCool = true -- cooldown
 		UserInputService.InputBegan:Connect(function(input)
 			if Seat.Occupant == Player.Character:FindFirstChildOfClass("Humanoid") and input.KeyCode == Enum.KeyCode.R and RCool then
 				RCool = false
-				local BodyGyro = Seat.BodyGyro -- pre made in every car
+				local BodyGyro = Chassis.BodyGyro -- pre made in every car
 				BodyGyro.MaxTorque = Vector3.new(4000000,0,4000000) -- flip the car
 				task.wait(3)
 				BodyGyro.MaxTorque = Vector3.zero
@@ -213,6 +275,14 @@ function module.HandleCar(Car:Model)
 
 	local LOffset = {} -- got unused but i have plans to reimplement it later
 	local LRotation = {} -- rotation of each wheel because aproximations were looking pretty bad
+
+	-- Engine and transmission state
+	local EngineRPM = 0
+	local CurrentGear = 1
+	local SwitchingGear = 1
+	local ClutchEngagement = 1
+	local ShiftTimer = 0
+	local IsShifting = false
 
 	--[[
 	Setup the car tires
@@ -257,9 +327,12 @@ function module.HandleCar(Car:Model)
 
 	local RayParams = RaycastParams.new() -- small optimisation so it isnt called multiple time
 
+	-- initialize engine at idle
+	EngineRPM = Config.EngineIdleRPM
+
 	-- Main loop
 	function data.run(delta)
-		if not Chassis then warn("Out of renderDistance") return end
+		if not Chassis then return end
 
 		local WN:number = #Car.Wheels:GetChildren() -- WheelNumber
 		WN = (WN==0 and 1 or WN) -- if the player is out of render distance of wheels but not the car
@@ -280,12 +353,83 @@ function module.HandleCar(Car:Model)
 
 		-- updating smooth values and the car animation data
 		SmoothSteer = math.abs(Seat.SteerFloat-SmoothSteer)<=delta*Config.SteerSpeed and Seat.SteerFloat or SmoothSteer+math.sign(Seat.SteerFloat-SmoothSteer)*delta*Config.SteerSpeed -- Steering smoothing
-		SmoothThrottle = math.abs(math.abs(Seat.ThrottleFloat)-SmoothThrottle)*Config.Acceleration<=delta and math.abs(Seat.ThrottleFloat) or SmoothThrottle+math.sign(math.abs(Seat.ThrottleFloat)-SmoothThrottle)*delta*Config.Acceleration -- This is actually the acceleration of the car
+		SmoothThrottle = math.abs(Seat.ThrottleFloat-SmoothThrottle)*Config.Acceleration<=delta and Seat.ThrottleFloat or SmoothThrottle+math.sign(Seat.ThrottleFloat-SmoothThrottle)*delta*Config.Acceleration -- This is actually the acceleration of the car
+		
+		if SmoothThrottle~=0 then
+			LDirection = math.sign(SmoothThrottle)
+		end
+		
+		-- handle gear shifting
+		if IsShifting then
+			ShiftTimer += delta
+			-- smooth clutch disengagement then re-engagement
+			local progress = ShiftTimer / Config.ShiftTime
+			if progress < 0.4 then
+				-- disengage clutch (first 40% of shift)
+				ClutchEngagement = 1 - (progress / 0.4)
+			elseif progress < 0.6 then
+				-- clutch fully disengaged (middle 20%)
+				ClutchEngagement = 0
+				CurrentGear = SwitchingGear
+			else
+				-- re-engage clutch (last 40%)
+				ClutchEngagement = math.min((progress - 0.6) / 0.4,1)
+			end
+
+			if ShiftTimer >= Config.ShiftTime then
+				IsShifting = false
+				ShiftTimer = 0
+				ClutchEngagement = 1
+			end
+		else
+			-- calculate vehicle speed for shift logic
+			local vehicleSpeed = Chassis.AssemblyLinearVelocity.Magnitude
+
+			local targetGear = HandleAutoTransmission(EngineRPM, CurrentGear, SmoothThrottle, vehicleSpeed, Config)
+			if targetGear ~= CurrentGear then
+				SwitchingGear = targetGear
+				IsShifting = true
+				ShiftTimer = 0
+			end
+		end
+
+		-- calculate average wheel angular velocity for clutch calculation
+		local totalWheelAngVel = 0
+		local wheelCount = 0
+
+		for i,Wheel in Car.Wheels:GetChildren() do
+			if Wheel:FindFirstChild("Hitbox") then
+				local Part:BasePart = Wheel.Hitbox
+				local LocalVel = Chassis.CFrame:VectorToObjectSpace(Part.AssemblyLinearVelocity)
+				local wheelRadius = Part.Size.Y / 2
+				local wheelAngVel = LocalVel.Z / wheelRadius -- angular velocity in rad/s
+				totalWheelAngVel += math.abs(wheelAngVel)
+				wheelCount += 1
+			end
+		end
+
+		local avgWheelAngVel = wheelCount > 0 and totalWheelAngVel / wheelCount or 0
+
+		-- calculate engine forces
+		local currentGearRatio = Config.GearRatios[CurrentGear] or 1
+		local throttleTorque = CalculateEngineTorque(EngineRPM, SmoothThrottle, Config)
+		local engineFriction = Config.EngineFrictionCoefficient * EngineRPM * EngineRPM -- scales with RPM squared
+		local clutchDrag = CalculateClutchTorque(EngineRPM, avgWheelAngVel, currentGearRatio, ClutchEngagement, Config)
+
+		-- update engine RPM
+		EngineRPM = UpdateEngineRPM(EngineRPM, throttleTorque, engineFriction, clutchDrag, Config, delta)
+
+		-- idle control when no throttle
+		if SmoothThrottle < 0.01 and EngineRPM < Config.EngineIdleRPM * 1.1 then
+			EngineRPM = math.max(EngineRPM, Config.EngineIdleRPM)
+		end
 
 		if RunService:IsClient() then -- Since not all cars have animations its run in a seperate module
 			Car.AnimationData.SmoothSteer.Value = SmoothSteer
 			Car.AnimationData.SmoothThrottle.Value = SmoothThrottle 
 			Car.AnimationData.SlipAngle.Value = 0 -- Reset
+			Car.AnimationData.EngineRPM.Value = EngineRPM
+			Car.AnimationData.CurrentGear.Value = CurrentGear
 		end
 
 		for i,Wheel in Car.Wheels:GetChildren() do
@@ -307,7 +451,13 @@ function module.HandleCar(Car:Model)
 				if RunService:IsClient() then
 					Part.Attachment:FindFirstChildOfClass("Trail").Enabled = false -- imagine forgetting this could not be me
 					AnimationOffset = math.lerp(LOffset[Wheel.Name],MaxWheelAnimSize,Smoother) -- Smoothing the wheel height
-					LRotation[Wheel.Name]+=(Config.MaxSpeed*SmoothThrottle*Seat.ThrottleFloat)%(math.pi*2) -- fun fact i started from the bottom and got to the top to add the comments so its explained later
+
+					-- wheel rotation when airborne based on engine RPM
+					local wheelRadius = Part.Size.Y / 2
+					local wheelAngVel = (EngineRPM * 2 * math.pi / 60) / (currentGearRatio * Config.FinalDriveRatio)
+					LRotation[Wheel.Name] += wheelAngVel * delta
+					LRotation[Wheel.Name] = LRotation[Wheel.Name] % (math.pi * 2)
+
 					UpdateWheelTransform(Wheel, AnimationOffset, LRotation[Wheel.Name], SmoothSteer, Config)
 					LOffset[Wheel.Name] = AnimationOffset -- Set the animation offset to give the illision the wheels are off the ground
 				end
@@ -333,12 +483,10 @@ function module.HandleCar(Car:Model)
 			local SpringUpVector = Part.CFrame.UpVector -- a shortcut for the next parts
 			local Offset = Config.SuspensionRestLength-result.Distance
 			local Damping = LocalVelocity.Position.Y
-			local h = math.clamp(1 - math.min(1,LocalVelocity.Z/Config.MaxSpeed*LDirection*-1),-1,1) -- power reduction at speed
-			LDirection = Seat.ThrottleFloat~=0 and Seat.ThrottleFloat or LDirection -- Makes sure the car dont go in the wrong direction after releasing throttle
-			local Throttle = SmoothThrottle*Config.EngineMaxTorque*math.sign(Seat.ThrottleFloat+.001*LDirection) -- should never be 0
 
-			local ZForce, XForce, Drifting = CalculateTireForces(LocalVelocity, Throttle, h, SmoothThrottle, Config)
-
+			local wheelRadius = Part.Size.Y / 2
+			local ZForce, XForce, Drifting = CalculateTireForces(LocalVelocity, EngineRPM, SmoothThrottle, CurrentGear, ClutchEngagement, Config, LDirection)
+			
 			local SlipAngle = math.atan2(LocalVelocity.X, math.abs(LocalVelocity.Z)) -- Used for animations
 			Car.AnimationData.SlipAngle.Value += SlipAngle
 
@@ -357,9 +505,9 @@ function module.HandleCar(Car:Model)
 					+GVel*Part.AssemblyMass /WN -- applying velocity from the ground
 			) 
 
-			if RunService:IsClient() then
+			if RunService:IsClient() and RunService:IsStudio() then
 				-- it look like a dumb idea but its needed for the Gizmos to show
-				-- it would get removed outside of testing
+				-- it is indeed also gonna create N couroutines and lag the game but it is a studio only for that exact reason i cannot get around it sadly
 
 				task.spawn(function()
 					RunService.RenderStepped:Wait()
